@@ -114,9 +114,7 @@ impl Upstream for LiveUpstream {
             .client
             .request(method, format!("{}{}", self.origin, request.path));
         for (name, value) in &request.headers {
-            // `host` names the loopback proxy's own origin; forwarding it would point the provider
-            // back at us. reqwest sets the correct host for the outbound origin itself.
-            if name.eq_ignore_ascii_case("host") {
+            if !is_forwardable(name) {
                 continue;
             }
             outbound = outbound.header(name, value);
@@ -147,6 +145,35 @@ impl Upstream for LiveUpstream {
             })
         }
     }
+}
+
+/// Whether an agent's request header may be copied onto the outbound relay.
+///
+/// Everything end-to-end passes — the credential above all. What is dropped describes the hop to
+/// the loopback listener rather than the request itself:
+/// - `host` names the listener's own origin; reqwest sets the provider's.
+/// - Framing (`content-length`, `transfer-encoding`, and the other hop-by-hop headers): the body
+///   was buffered and is re-serialized below, so the agent's framing no longer describes it.
+/// - `accept-encoding`: this client is built without decompression, and the relayed response
+///   reaches both the agent and the tape with only its `content-type` kept, so a compressed body
+///   would arrive as undecodable bytes. Asking for identity keeps the answer readable on both.
+fn is_forwardable(name: &str) -> bool {
+    const DROPPED: &[&str] = &[
+        "host",
+        "accept-encoding",
+        "connection",
+        "content-length",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    !DROPPED
+        .iter()
+        .any(|dropped| name.eq_ignore_ascii_case(dropped))
 }
 
 /// The [`Upstream`] of a strict replay: there is none. Every cache miss fails with

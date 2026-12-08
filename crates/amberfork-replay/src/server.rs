@@ -19,7 +19,7 @@
 //! guard is held across that await.
 
 use crate::{Miss, ReplayProxy, Upstream};
-use amberfork_record::{Body, CapturedRequest, CapturedResponse, Cassette, retain_request_headers};
+use amberfork_record::{Body, CapturedRequest, CapturedResponse, Cassette};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -178,15 +178,18 @@ async fn answer<U: Upstream + 'static>(
     let captured = CapturedRequest {
         method,
         path,
-        // Reuse record's single allowlist: the re-executed cassette is shareable, so the agent's
-        // credential must be dropped here just as it is on capture. Headers are not load-bearing
-        // for matching either, so this only governs what reaches the re-executed tape.
-        headers: retain_request_headers(
-            parts
-                .headers
-                .iter()
-                .map(|(n, v)| (n.as_str(), v.as_bytes())),
-        ),
+        // Every header the agent sent, credential included: on a cache miss this request is what
+        // the live relay forwards, and the provider authenticates the agent by that credential.
+        // The cassette allowlist is applied where the turn is written to the tape
+        // (`ReplayProxy::answer`), not here — what reaches the provider and what reaches the
+        // shareable tape are different questions, exactly as on the record path.
+        headers: parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+            })
+            .collect(),
         body: Body::from_bytes(&body),
     };
 

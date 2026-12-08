@@ -5,7 +5,9 @@
 //! issues, it serves the recorded response on a hit and relays through the provider on a miss —
 //! and, either way, records the turn onto a growing re-executed cassette.
 
-use amberfork_record::{CapturedRequest, CapturedResponse, Cassette, Exchange};
+use amberfork_record::{
+    CapturedRequest, CapturedResponse, Cassette, Exchange, retain_request_headers,
+};
 
 use crate::{Replay, Upstream, UpstreamError};
 
@@ -85,6 +87,18 @@ impl<U: Upstream> ReplayProxy<U> {
                 });
                 self.upstream.send(&request).await?
             }
+        };
+        // The tape is as shareable as a recorded cassette, so the request is cut down to record's
+        // single header allowlist here, at the one place the tape is written. The relay above has
+        // already sent the full header set — the credential is how the provider authenticates.
+        let request = CapturedRequest {
+            headers: retain_request_headers(
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_bytes())),
+            ),
+            ..request
         };
         self.reexecuted.exchanges.push(Exchange {
             idx: self.reexecuted.exchanges.len(),

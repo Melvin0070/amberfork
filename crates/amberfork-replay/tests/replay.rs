@@ -152,3 +152,68 @@ async fn the_agents_credential_never_reaches_the_reexecuted_cassette() {
         "the agent's credential leaked into the re-executed cassette: {serialized}"
     );
 }
+
+/// An upstream that answers every miss the same way and keeps the headers each relay carried —
+/// what a provider would see. `ScriptedUpstream` ignores the request, so it cannot tell whether
+/// the credential made it past the listener. Cloning shares the log, so the test keeps a handle
+/// while the server owns the upstream.
+#[derive(Clone, Default)]
+struct HeaderSpy {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Headers>>>,
+}
+
+/// One relayed request's headers, as `CapturedRequest` carries them.
+type Headers = Vec<(String, String)>;
+
+impl amberfork_replay::Upstream for HeaderSpy {
+    async fn send(
+        &self,
+        request: &CapturedRequest,
+    ) -> Result<CapturedResponse, amberfork_replay::UpstreamError> {
+        self.seen.lock().unwrap().push(request.headers.clone());
+        Ok(response("live answer"))
+    }
+}
+
+#[tokio::test]
+async fn a_live_relay_carries_the_agents_credential_upstream() {
+    // Past the branch the re-driven agent talks to the real provider through this listener, and
+    // the provider authenticates it by the key its SDK attached. The cassette allowlist decides
+    // what reaches the *tape*; it must not decide what reaches the provider, or every
+    // authenticated relay (`replay --upstream`, `diff --verify`) is answered with a 401.
+    let spy = HeaderSpy::default();
+    let server = ReplayServer::bind(cassette(&[("q1", "a1")]), spy.clone(), "reexec")
+        .await
+        .expect("bind replay server");
+
+    agent_call(&server.base_url(), &body_of("off the tape")).await;
+
+    let seen = spy.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "exactly one miss was relayed");
+    assert!(
+        seen[0]
+            .iter()
+            .any(|(name, value)| name == "authorization" && value == &format!("Bearer {SECRET}")),
+        "the relay must carry the agent's credential to the provider, saw {:?}",
+        seen[0]
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_turn_keeps_the_credential_off_the_reexecuted_cassette() {
+    // The other half of the same boundary: the credential that now reaches the provider must
+    // still never reach the re-executed tape, on the live path as on the recorded one.
+    let server = ReplayServer::bind(cassette(&[("q1", "a1")]), HeaderSpy::default(), "reexec")
+        .await
+        .expect("bind replay server");
+
+    agent_call(&server.base_url(), &body_of("off the tape")).await;
+
+    let reexecuted = server.reexecuted().await;
+    assert_eq!(reexecuted.exchanges.len(), 1);
+    let serialized = serde_json::to_string(&reexecuted).expect("serialize cassette");
+    assert!(
+        !serialized.contains(SECRET),
+        "the agent's credential leaked into the re-executed cassette: {serialized}"
+    );
+}
